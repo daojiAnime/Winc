@@ -20,6 +20,11 @@ menu-window = 視窗
 menu-window-enter-full-screen = 進入全螢幕
 menu-window-minimize = 最小化
 menu-window-zoom = 縮放
+menu-window-show-tab-bar = 顯示標籤頁列
+menu-window-show-previous-tab = 顯示上一個標籤頁
+menu-window-show-next-tab = 顯示下一個標籤頁
+menu-window-move-tab-to-new-window = 將標籤頁移到新視窗
+menu-window-merge-all = 合併所有視窗
 menu-window-bring-all-to-front = 前置全部視窗
 
 ## 狀態列選單

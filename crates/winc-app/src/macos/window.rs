@@ -118,6 +118,46 @@ pub fn show_without_focus(window: &Window) {
 /// `NSWindowStyleMaskFullScreen`：窗口处于全屏（或正在进入全屏）时 `styleMask` 含这一位。
 const STYLE_FULL_SCREEN: usize = 1 << 14;
 
+/// `NSWindowStyleMaskFullSizeContentView`：内容视图铺到标题栏下方时 `styleMask` 含这一位。
+const STYLE_FULL_SIZE_CONTENT_VIEW: usize = 1 << 15;
+
+/// `NSWindowTitleVisible`：系统在原生标题栏中显示窗口标题。
+const TITLE_VISIBLE: isize = 0;
+
+/// `NSWindowTitleHidden`：隐藏系统标题，由应用自己绘制顶栏。
+const TITLE_HIDDEN: isize = 1;
+
+/// `NSWindowTabbingModeAutomatic`：允许窗口通过菜单、拖拽或系统偏好合并为原生标签页。
+const TABBING_AUTOMATIC: isize = 0;
+
+/// `NSWindowTabbingModeDisallowed`：禁止窗口并入系统标签组（例如独立设置窗口和测量窗口）。
+const TABBING_DISALLOWED: isize = 2;
+
+/// 编辑窗口共用的原生标签组标识，使「合并所有窗口」只归组同类主窗口。
+const WORKSPACE_TABBING_ID: &str = "winc.workspace";
+
+/// 配置 `window` 的 macOS 原生窗口标签页行为：`allow` 为真时允许归入主窗口标签组，为假时
+/// 禁止合并（避免独立设置窗口或测量窗口被并入项目标签组）。
+pub fn configure_window_tabbing(window: &Window, allow: bool) {
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    let identifier = allow.then(|| ns_string(WORKSPACE_TABBING_ID)).flatten();
+    let mode = if allow {
+        TABBING_AUTOMATIC
+    } else {
+        TABBING_DISALLOWED
+    };
+    // SAFETY: `ns_window` 来自主线程上仍然存活的 `winit` 窗口；`setTabbingIdentifier:` 与
+    // `setTabbingMode:` 均为 `NSWindow` 的公开 setter，`identifier` 在本块内有效。
+    unsafe {
+        if let Some(identifier) = &identifier {
+            let () = msg_send![ns_window, setTabbingIdentifier: &**identifier];
+        }
+        let () = msg_send![ns_window, setTabbingMode: mode];
+    }
+}
+
 /// 窗口的红绿灯：窗口模式下放进顶栏并垂直居中，全屏时交还给 `AppKit`。
 ///
 /// 全屏时 `AppKit` 在屏幕顶部显示的标题栏中绘制红绿灯，并按其默认位置排列：进入全屏的过渡开始时
@@ -147,6 +187,10 @@ struct Lights {
     fullscreen: std::cell::Cell<bool>,
     /// 是否正在退出全屏：退出的过渡开始时为真，结束时为假。
     exiting: std::cell::Cell<bool>,
+    /// 当前是否因系统原生标签页栏可见而改用原生标题栏（取消 `FULL_SIZE_CONTENT_VIEW`）。
+    tab_bar: std::cell::Cell<bool>,
+    /// 正在切换标题栏模式：防止 `setStyleMask:` 期间触发的尺寸通知再次重入。
+    syncing: std::cell::Cell<bool>,
     /// 按钮位置改变后调用，由应用重新计算布局并重画。
     moved: Box<dyn Fn()>,
 }
@@ -170,11 +214,12 @@ impl TrafficLights {
             (retained, style)
         };
         let fullscreen = style & STYLE_FULL_SCREEN != 0;
+        let tab_bar = style & STYLE_FULL_SIZE_CONTENT_VIEW == 0;
         let shared = std::rc::Rc::new(Lights {
             window,
             bar_height,
             left,
-            end: std::cell::Cell::new(if fullscreen {
+            end: std::cell::Cell::new(if fullscreen || tab_bar {
                 0.0
             } else {
                 crate::theme::TRAFFIC_LIGHTS_END
@@ -183,6 +228,8 @@ impl TrafficLights {
             native: std::cell::Cell::new(None),
             fullscreen: std::cell::Cell::new(fullscreen),
             exiting: std::cell::Cell::new(false),
+            tab_bar: std::cell::Cell::new(tab_bar),
+            syncing: std::cell::Cell::new(false),
             moved: Box::new(moved),
         });
         let mut tokens = Vec::new();
@@ -207,6 +254,43 @@ impl TrafficLights {
                     queue: queue,
                     usingBlock: &*block
                 ]
+            };
+            tokens.extend(token);
+        }
+        // 监听标题栏容器的尺寸变化：合并窗口、拖出标签或开关原生标签页栏都会改变其高度，
+        // 届时通知应用在下一轮事件循环中同步原生标题栏与自绘顶栏模式。
+        if let Some(name) = ns_string("NSViewFrameDidChangeNotification") {
+            let lights = std::rc::Rc::clone(&shared);
+            // SAFETY: `shared.window` 是主线程上有效的 `NSWindow`；`close` 与 `container`
+            // 均先判空后使用，`setPostsFrameChangedNotifications:` 与通知中心注册均为公开
+            // API。返回的监听对象存入 `tokens`，释放时注销。
+            let token: Option<Retained<AnyObject>> = unsafe {
+                let close: *mut AnyObject =
+                    msg_send![&*shared.window, standardWindowButton: BUTTONS[0]];
+                if let Some(container) = close.as_ref().and_then(|c| titlebar_container(c)) {
+                    let () = msg_send![container, setPostsFrameChangedNotifications: Bool::YES];
+                    let block = RcBlock::new(move |_note: *mut AnyObject| {
+                        if !lights.fullscreen.get()
+                            && !lights.exiting.get()
+                            && !lights.syncing.get()
+                            && lights.wants_native_title_bar() != lights.tab_bar.get()
+                        {
+                            (lights.moved)();
+                        }
+                    });
+                    let center: *mut AnyObject =
+                        msg_send![class!(NSNotificationCenter), defaultCenter];
+                    let queue: *mut AnyObject = std::ptr::null_mut();
+                    msg_send![
+                        center,
+                        addObserverForName: &*name,
+                        object: container,
+                        queue: queue,
+                        usingBlock: &*block
+                    ]
+                } else {
+                    None
+                }
             };
             tokens.extend(token);
         }
@@ -235,6 +319,15 @@ impl TrafficLights {
     /// 设置界面缩放倍数 `zoom`，之后的 [`Self::place`] 按缩放后的顶栏摆放。
     pub fn set_zoom(&self, zoom: f64) {
         self.shared.zoom.set(zoom);
+    }
+
+    /// 按当前原生标签页栏的可见状态切换原生标题栏与自绘透明标题栏，返回模式是否发生变化。
+    ///
+    /// 原生标签页栏可见时退出 `FULL_SIZE_CONTENT_VIEW`，避免系统标签栏遮挡应用顶栏，并将
+    /// 红绿灯交还给系统标题栏（[`Self::end`] 变为 0）；回到单窗口无标签栏时恢复透明标题栏并
+    /// 重新摆放红绿灯。必须在事件循环顶层（非 `AppKit` 布局回调内）调用。
+    pub fn sync_tab_bar(&self) -> bool {
+        self.shared.sync_tab_bar()
     }
 }
 
@@ -270,28 +363,104 @@ impl Lights {
             Step::WillEnter => {
                 self.fullscreen.set(true);
                 self.exiting.set(false);
-                self.set_hidden(false);
-                self.restore();
+                if !self.tab_bar.get() {
+                    self.set_hidden(false);
+                    self.restore();
+                }
                 Some(0.0)
             }
             Step::WillExit => {
                 self.fullscreen.set(false);
                 self.exiting.set(true);
-                self.set_hidden(true);
-                self.place()
+                if self.tab_bar.get() {
+                    Some(0.0)
+                } else {
+                    self.set_hidden(true);
+                    self.place()
+                }
             }
             Step::DidExit => {
                 self.fullscreen.set(false);
                 self.exiting.set(false);
-                let end = self.place();
-                self.set_hidden(false);
-                end
+                if self.tab_bar.get() {
+                    Some(0.0)
+                } else {
+                    let end = self.place();
+                    self.set_hidden(false);
+                    end
+                }
             }
         };
         if let Some(end) = end {
             self.set_end(end);
         }
         (self.moved)();
+    }
+
+    /// 系统是否正在显示（或即将显示）原生窗口标签页栏。
+    fn wants_native_title_bar(&self) -> bool {
+        let ns_window = &*self.window;
+        // SAFETY: `ns_window` 是本结构持有的主线程 `NSWindow`；`tabGroup`、`isTabBarVisible`、
+        // `windows` 和 `count` 均为公开只读属性，返回的指针先判空再使用。
+        unsafe {
+            let group: *mut AnyObject = msg_send![ns_window, tabGroup];
+            let Some(group) = group.as_ref() else {
+                return false;
+            };
+            let visible: Bool = msg_send![group, isTabBarVisible];
+            if visible.as_bool() {
+                return true;
+            }
+            let windows: *mut AnyObject = msg_send![group, windows];
+            windows.as_ref().is_some_and(|list| {
+                let count: usize = msg_send![list, count];
+                count > 1
+            })
+        }
+    }
+
+    /// 同步原生标题栏与透明自绘标题栏模式，返回是否发生了切换。
+    fn sync_tab_bar(&self) -> bool {
+        if self.fullscreen.get() || self.exiting.get() || self.syncing.get() {
+            return false;
+        }
+        let want_native = self.wants_native_title_bar();
+        if want_native == self.tab_bar.get() {
+            return false;
+        }
+        self.syncing.set(true);
+        self.tab_bar.set(want_native);
+        let ns_window = &*self.window;
+        // SAFETY: `ns_window` 是主线程上有效的 `NSWindow`；修改 `styleMask`、`titleVisibility`、
+        // `titlebarAppearsTransparent` 和 `frame` 均为公开 API，由 `syncing` 标志避免重入。
+        unsafe {
+            let old_frame: CGRect = msg_send![ns_window, frame];
+            let style: usize = msg_send![ns_window, styleMask];
+            if want_native {
+                self.restore();
+                if style & STYLE_FULL_SIZE_CONTENT_VIEW != 0 {
+                    let () =
+                        msg_send![ns_window, setStyleMask: style & !STYLE_FULL_SIZE_CONTENT_VIEW];
+                    let () = msg_send![ns_window, setTitlebarAppearsTransparent: Bool::NO];
+                    let () = msg_send![ns_window, setTitleVisibility: TITLE_VISIBLE];
+                    let () = msg_send![ns_window, setFrame: old_frame, display: Bool::YES];
+                }
+                self.set_end(0.0);
+            } else {
+                if style & STYLE_FULL_SIZE_CONTENT_VIEW == 0 {
+                    let () =
+                        msg_send![ns_window, setStyleMask: style | STYLE_FULL_SIZE_CONTENT_VIEW];
+                    let () = msg_send![ns_window, setTitlebarAppearsTransparent: Bool::YES];
+                    let () = msg_send![ns_window, setTitleVisibility: TITLE_HIDDEN];
+                    let () = msg_send![ns_window, setFrame: old_frame, display: Bool::YES];
+                }
+                if let Some(end) = self.place() {
+                    self.set_end(end);
+                }
+            }
+        }
+        self.syncing.set(false);
+        true
     }
 
     /// 记下红绿灯右端的位置 `end`（逻辑像素），返回是否有变化。
@@ -306,7 +475,7 @@ impl Lights {
     /// 全屏时不移动按钮，返回 0：系统不在窗口内绘制红绿灯，布局按无红绿灯处理，顶栏左侧不保留
     /// 其位置。取不到按钮时返回 `None`，调用方保留现有布局。
     fn place(&self) -> Option<f64> {
-        if self.fullscreen.get() {
+        if self.fullscreen.get() || self.tab_bar.get() || self.wants_native_title_bar() {
             return Some(0.0);
         }
         let ns_window = &*self.window;
@@ -506,8 +675,16 @@ pub fn window_corner_radii(window: &Window) -> [f32; 4] {
     let Some(ns_window) = ns_window(window) else {
         return [0.0; 4];
     };
-    let radii =
+    let mut radii =
         frame_corner_radii(ns_window).unwrap_or_else(|| [private_corner_radius(ns_window); 4]);
+    // 窗口切到原生标题栏（例如显示系统标签页栏）时，内容视图顶边位于标题栏下方，不再贴着
+    // 窗口顶部的圆角。
+    // SAFETY: `ns_window` 来自主线程上仍然存活的 `winit` 窗口，`styleMask` 是公开只读属性。
+    let style: usize = unsafe { msg_send![ns_window, styleMask] };
+    if style & STYLE_FULL_SIZE_CONTENT_VIEW == 0 {
+        radii[0] = 0.0;
+        radii[1] = 0.0;
+    }
     radii.map(|radius| {
         if radius.is_finite() && radius > 0.0 {
             radius as f32
@@ -635,4 +812,41 @@ unsafe fn titlebar_container(view: &AnyObject) -> Option<&AnyObject> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::tests::method_encoding;
+
+    #[test]
+    fn tabbing_and_title_bar_selectors_match_appkit() {
+        let set_bool = format!("v@:{}", Bool::ENCODING);
+        let set_frame = format!("v@:{}{}", CGRect::ENCODING, Bool::ENCODING);
+        for (class, selector, encoding) in [
+            (c"NSWindow", sel!(setTabbingIdentifier:), "v@:@"),
+            (c"NSWindow", sel!(setTabbingMode:), "v@:q"),
+            (c"NSWindow", sel!(tabGroup), "@@:"),
+            (c"NSWindow", sel!(setStyleMask:), "v@:Q"),
+            (
+                c"NSWindow",
+                sel!(setTitlebarAppearsTransparent:),
+                set_bool.as_str(),
+            ),
+            (c"NSWindow", sel!(setTitleVisibility:), "v@:q"),
+            (c"NSWindow", sel!(setFrame:display:), set_frame.as_str()),
+            (c"NSWindow", sel!(toggleTabBar:), "v@:@"),
+            (c"NSWindow", sel!(selectPreviousTab:), "v@:@"),
+            (c"NSWindow", sel!(selectNextTab:), "v@:@"),
+            (c"NSWindow", sel!(moveTabToNewWindow:), "v@:@"),
+            (c"NSWindow", sel!(mergeAllWindows:), "v@:@"),
+            (
+                c"NSView",
+                sel!(setPostsFrameChangedNotifications:),
+                set_bool.as_str(),
+            ),
+        ] {
+            assert_eq!(method_encoding(class, selector, true), encoding);
+        }
+    }
 }

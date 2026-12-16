@@ -34,8 +34,9 @@ static DOCK_MENU: OnceLock<DockMenu> = OnceLock::new();
 /// 程序坞菜单里「新建窗口」的动作名，添加在 `winit` 的应用委托上。
 const NEW_WINDOW_ACTION: &CStr = c"wincNewWindow:";
 
-/// 在菜单栏上加「窗口」菜单（进入全屏幕 ⌃⌘F、最小化 ⌘M、缩放、全部前置，下面是 `AppKit` 列出
-/// 的各窗口和窗口平铺项），并在程序坞菜单里加「新建窗口」，选中时调用 `new_window`。
+/// 在菜单栏上加「窗口」菜单（进入全屏幕 ⌃⌘F、最小化 ⌘M、缩放、标签页与合并窗口、全部前置，
+/// 下面是 `AppKit` 列出的各窗口和窗口平铺项），并在程序坞菜单里加「新建窗口」，选中时调用
+/// `new_window`。
 ///
 /// 必须在事件循环开始之后（`winit` 已建好菜单和应用委托）调用；只有第一次调用生效。
 pub fn add_window_menus(open: impl Fn() + Send + Sync + 'static) {
@@ -135,6 +136,41 @@ pub fn add_window_menus(open: impl Fn() + Send + Sync + 'static) {
                 menu,
                 winc_i18n::t!("menu-window-zoom"),
                 sel!(performZoom:),
+                "",
+            );
+            let tab_separator: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+            let () = msg_send![menu, addItem: tab_separator];
+            // 原生窗口标签页动作的目标均为空：启用状态以及「显示标签页栏 / 隐藏标签页栏」
+            // 的标题切换由 `AppKit` 按当前窗口的标签组状态处理；不绑定快捷键以免与编辑区
+            // 内部标签切换的键位冲突。
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-show-tab-bar"),
+                sel!(toggleTabBar:),
+                "",
+            );
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-show-previous-tab"),
+                sel!(selectPreviousTab:),
+                "",
+            );
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-show-next-tab"),
+                sel!(selectNextTab:),
+                "",
+            );
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-move-tab-to-new-window"),
+                sel!(moveTabToNewWindow:),
+                "",
+            );
+            add_item(
+                menu,
+                winc_i18n::t!("menu-window-merge-all"),
+                sel!(mergeAllWindows:),
                 "",
             );
             let separator: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];

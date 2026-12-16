@@ -153,6 +153,10 @@ impl ApplicationHandler<UserEvent> for App {
 
         #[cfg(target_os = "macos")]
         {
+            crate::macos::configure_window_tabbing(
+                &window,
+                !self.is_settings_window() && !self.frame.bench.silent(),
+            );
             crate::macos::keep_title_bar_drags(&window);
             if let Some(proxy) = self.link.proxy.clone() {
                 crate::macos::hook_text_input(&window, proxy);
@@ -862,6 +866,10 @@ impl App {
             UserEvent::TrafficLightsMoved => {
                 // 退出全屏时，最后一次大小改变发生在系统结束全屏状态之前，过渡结束时须再次读取。
                 self.sync_fullscreen();
+                #[cfg(target_os = "macos")]
+                if let Some(lights) = &self.link.traffic_lights {
+                    lights.sync_tab_bar();
+                }
                 self.sync_window_corners();
                 #[cfg(target_os = "macos")]
                 self.finish_hiding();
